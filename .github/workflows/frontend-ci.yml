@@ -1,7 +1,6 @@
-name: Frontend CI Pipeline
+name: Application CI Pipeline
 
 on:
-
   pull_request:
     branches:
       - main
@@ -10,295 +9,324 @@ on:
     branches:
       - main
 
+  workflow_dispatch:
+
+# Prevent overlapping pipeline executions for the same branch.
+concurrency:
+  group: application-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Default permissions are read-only.
 permissions:
   contents: read
 
-concurrency:
-  group: frontend-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
 
-  # ========================================
-  # JOB 1: CODE VALIDATION AND TESTING
-  # ========================================
+  # --------------------------------------------------
+  # JOB 1: PULL REQUEST VALIDATION
+  # --------------------------------------------------
 
   validate:
 
-    name: Code Validation
+    name: Code Quality and Validation
 
     runs-on: ubuntu-latest
 
-    steps:
-
-      - name: Checkout Repository
-        uses: actions/checkout@<VERIFIED_COMMIT_SHA>
-
-      - name: Setup Node.js
-        uses: actions/setup-node@<VERIFIED_COMMIT_SHA>
-        with:
-          node-version: ${{ vars.NODE_VERSION }}
-          cache: npm
-
-      - name: Install Dependencies
-        run: npm ci
-
-      - name: Run Linting
-        run: ${{ vars.LINT_COMMAND }}
-
-      - name: Run Unit Tests
-        run: ${{ vars.TEST_COMMAND }}
-
-      - name: Build Application
-        run: ${{ vars.BUILD_COMMAND }}
-
-
-  # ========================================
-  # JOB 2: SECRET AND DEPENDENCY SCANNING
-  # ========================================
-
-  security-scan:
-
-    name: Source Security Scan
-
-    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
 
     permissions:
       contents: read
+      security-events: write
 
     steps:
 
-      - name: Checkout Repository
-        uses: actions/checkout@<VERIFIED_COMMIT_SHA>
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Gitleaks Secret Scanning
-        uses: gitleaks/gitleaks-action@<VERIFIED_COMMIT_SHA>
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run Linting
+        run: |
+          chmod +x ./ci/lint.sh
+          ./ci/lint.sh
 
-      - name: Dependency Review
-        if: github.event_name == 'pull_request'
-        uses: actions/dependency-review-action@<VERIFIED_COMMIT_SHA>
+      - name: Run Unit Tests
+        run: |
+          chmod +x ./ci/test.sh
+          ./ci/test.sh
+
+      - name: Validate Kubernetes and Helm Manifests
+        run: |
+          chmod +x ./ci/validate-manifests.sh
+          ./ci/validate-manifests.sh
+
+      - name: Scan Repository for Secrets
+        uses: gitleaks/gitleaks-action@v2
+
+      - name: Scan Dependencies and Configuration
+        uses: aquasecurity/trivy-action@0.28.0
         with:
-          fail-on-severity: high
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+          ignore-unfixed: true
 
-
-  # ========================================
-  # JOB 3: BUILD AND PUBLISH IMAGE
-  # ========================================
+  # --------------------------------------------------
+  # JOB 2: BUILD AND PUBLISH CONTAINER IMAGE
+  # --------------------------------------------------
 
   build-and-publish:
 
-    name: Build and Publish Frontend Image
-
-    needs:
-      - validate
-      - security-scan
-
-    if: github.event_name == 'push'
+    name: Build, Scan and Publish Image
 
     runs-on: ubuntu-latest
+
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+
+    environment: DEV
 
     permissions:
       contents: read
       id-token: write
 
     outputs:
-      image_digest: ${{ steps.image-details.outputs.digest }}
-      image_repository: ${{ steps.image-details.outputs.repository }}
+      image_uri: ${{ steps.image.outputs.image_uri }}
+      image_digest: ${{ steps.image.outputs.image_digest }}
 
     steps:
 
-      - name: Checkout Repository
-        uses: actions/checkout@<VERIFIED_COMMIT_SHA>
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
 
-      # AWS OIDC authentication
-
+      # AWS authentication through OIDC.
       - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@<VERIFIED_COMMIT_SHA>
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
-          role-session-name: frontend-ci-${{ github.run_id }}
 
-      # Authenticate with ECR
-
+      # Login to Amazon ECR.
       - name: Login to Amazon ECR
         id: ecr-login
-        uses: aws-actions/amazon-ecr-login@<VERIFIED_COMMIT_SHA>
+        uses: aws-actions/amazon-ecr-login@v2
 
-      # Docker build
-
-      - name: Setup Docker Buildx
-        uses: docker/setup-buildx-action@<VERIFIED_COMMIT_SHA>
-
-      - name: Build Frontend Image
-        env:
-          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
-          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
-          IMAGE_TAG: ${{ github.sha }}
-
+      # Create immutable image tag using commit SHA.
+      - name: Generate Image Metadata
+        id: metadata
         run: |
+          IMAGE_TAG="${GITHUB_SHA}"
 
+          echo "image_tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+
+      # Build the image locally.
+      - name: Build Docker Image
+        run: |
           docker build \
-            --file "${{ vars.DOCKERFILE_PATH }}" \
-            --tag "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" \
-            .
+            -f "${{ vars.DOCKERFILE_PATH }}" \
+            -t "${{ vars.IMAGE_NAME }}:${{ steps.metadata.outputs.image_tag }}" \
+            "${{ vars.BUILD_CONTEXT }}"
 
-      # Image security scanning
-
-      - name: Trivy Image Scan
-        uses: aquasecurity/trivy-action@<VERIFIED_COMMIT_SHA>
+      # Scan image before publishing.
+      - name: Scan Docker Image
+        uses: aquasecurity/trivy-action@0.28.0
         with:
-          image-ref: ${{ steps.ecr-login.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}
+          image-ref: ${{ vars.IMAGE_NAME }}:${{ steps.metadata.outputs.image_tag }}
           format: table
           severity: CRITICAL,HIGH
-          ignore-unfixed: true
           exit-code: '1'
-          vuln-type: os,library
+          ignore-unfixed: true
 
-      # Generate SBOM
-
-      - name: Generate SBOM
-        uses: anchore/sbom-action@<VERIFIED_COMMIT_SHA>
+      # Generate SBOM.
+      - name: Generate Software Bill of Materials
+        uses: anchore/sbom-action@v0
         with:
-          image: ${{ steps.ecr-login.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}
+          image: ${{ vars.IMAGE_NAME }}:${{ steps.metadata.outputs.image_tag }}
           format: spdx-json
-          output-file: frontend-sbom.spdx.json
+          output-file: sbom.spdx.json
 
       - name: Upload SBOM Artifact
-        uses: actions/upload-artifact@<VERIFIED_COMMIT_SHA>
+        uses: actions/upload-artifact@v4
         with:
-          name: frontend-sbom
-          path: frontend-sbom.spdx.json
+          name: application-sbom
+          path: sbom.spdx.json
+          retention-days: 90
 
-      # Push only after successful security scanning
-
-      - name: Push Image to ECR
-        id: push
-        env:
-          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
-          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
-          IMAGE_TAG: ${{ github.sha }}
-
+      # Push the already-built and scanned image.
+      - name: Push Image to Amazon ECR
         run: |
+          ECR_REGISTRY="${{ vars.ECR_REGISTRY }}"
+          ECR_REPOSITORY="${{ vars.ECR_REPOSITORY }}"
+          IMAGE_TAG="${{ steps.metadata.outputs.image_tag }}"
 
-          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          docker tag \
+            "${{ vars.IMAGE_NAME }}:${IMAGE_TAG}" \
+            "${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+
+          docker push \
+            "${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+
+      # Retrieve the immutable image digest.
+      - name: Retrieve Published Image Digest
+        id: image
+        run: |
+          IMAGE_TAG="${{ steps.metadata.outputs.image_tag }}"
 
           IMAGE_DIGEST=$(aws ecr describe-images \
-            --repository-name "$ECR_REPOSITORY" \
-            --image-ids imageTag="$IMAGE_TAG" \
+            --repository-name "${{ vars.ECR_REPOSITORY }}" \
+            --image-ids imageTag="${IMAGE_TAG}" \
             --query 'imageDetails[0].imageDigest' \
             --output text)
 
-          echo "digest=$IMAGE_DIGEST" >> "$GITHUB_OUTPUT"
+          IMAGE_URI="${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}"
 
-      # Sign image
+          echo "image_uri=${IMAGE_URI}" >> "$GITHUB_OUTPUT"
+          echo "image_digest=${IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"
 
+      # Install Cosign.
       - name: Install Cosign
-        uses: sigstore/cosign-installer@<VERIFIED_COMMIT_SHA>
+        uses: sigstore/cosign-installer@v3
 
+      # Sign image using keyless signing and GitHub OIDC.
       - name: Sign Container Image
         env:
-          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
-          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
-          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
-
+          IMAGE_URI: ${{ steps.image.outputs.image_uri }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.image_digest }}
         run: |
+          cosign sign --yes "${IMAGE_URI}@${IMAGE_DIGEST}"
 
-          cosign sign --yes \
-            "$ECR_REGISTRY/$ECR_REPOSITORY@$IMAGE_DIGEST"
-
-      # Export image information
-
-      - name: Export Image Details
-        id: image-details
-        env:
-          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
-          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
-          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
-
-        run: |
-
-          echo "repository=$ECR_REGISTRY/$ECR_REPOSITORY" >> "$GITHUB_OUTPUT"
-
-          echo "digest=$IMAGE_DIGEST" >> "$GITHUB_OUTPUT"
-
-
-  # ========================================
-  # JOB 4: UPDATE GITOPS REPOSITORY
-  # ========================================
+  # --------------------------------------------------
+  # JOB 3: UPDATE GITOPS REPOSITORY
+  # --------------------------------------------------
 
   update-gitops:
 
-    name: Update GitOps Configuration
-
-    needs: build-and-publish
+    name: Update GitOps Repository
 
     runs-on: ubuntu-latest
 
+    needs:
+      - build-and-publish
+
+    environment: DEV
+
     permissions:
       contents: read
+      id-token: write
 
     steps:
 
-      - name: Generate GitHub App Token
+      # Generate GitHub App installation token.
+      - name: Generate GitOps Access Token
         id: app-token
-        uses: actions/create-github-app-token@<VERIFIED_COMMIT_SHA>
+        uses: actions/create-github-app-token@v1
         with:
           app-id: ${{ vars.GITOPS_APP_ID }}
           private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
           owner: ${{ vars.GITOPS_OWNER }}
           repositories: ${{ vars.GITOPS_REPOSITORY }}
 
+      # Checkout GitOps repository.
       - name: Checkout GitOps Repository
-        uses: actions/checkout@<VERIFIED_COMMIT_SHA>
+        uses: actions/checkout@v4
         with:
           repository: ${{ vars.GITOPS_OWNER }}/${{ vars.GITOPS_REPOSITORY }}
           token: ${{ steps.app-token.outputs.token }}
           ref: ${{ vars.GITOPS_BRANCH }}
           path: gitops
 
+      # Install yq for YAML modification.
       - name: Install YAML Processor
-        env:
-          YQ_VERSION: ${{ vars.YQ_VERSION }}
         run: |
-          curl -fsSL \
+          YQ_VERSION="v4.44.3"
+
+          sudo wget -q \
             "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64" \
-            -o yq
+            -O /usr/local/bin/yq
 
-          chmod +x yq
-          sudo mv yq /usr/local/bin/yq
+          sudo chmod +x /usr/local/bin/yq
 
-      - name: Update Frontend Image Digest
+      # Update image repository and digest.
+      - name: Update Image Digest
         working-directory: gitops
         env:
-          IMAGE_REPOSITORY: ${{ needs.build-and-publish.outputs.image_repository }}
+          IMAGE_REPOSITORY: ${{ needs.build-and-publish.outputs.image_uri }}
           IMAGE_DIGEST: ${{ needs.build-and-publish.outputs.image_digest }}
           VALUES_FILE: ${{ vars.GITOPS_VALUES_FILE }}
-
         run: |
-
           yq -i \
             '.image.repository = strenv(IMAGE_REPOSITORY) |
              .image.digest = strenv(IMAGE_DIGEST)' \
-            "$VALUES_FILE"
+            "${VALUES_FILE}"
 
+      # Create a pull request instead of directly changing main.
       - name: Create GitOps Pull Request
-        uses: peter-evans/create-pull-request@<VERIFIED_COMMIT_SHA>
-        with:
-          token: ${{ steps.app-token.outputs.token }}
-          path: gitops
-          branch: update-frontend-${{ github.sha }}
-          title: Update frontend image
-          body: |
-            Automated frontend image update.
+        working-directory: gitops
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          IMAGE_DIGEST: ${{ needs.build-and-publish.outputs.image_digest }}
+        run: |
+          BRANCH_NAME="deploy/dev/${GITHUB_SHA}"
 
-            Source commit: ${{ github.sha }}
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-            Image digest:
-            ${{ needs.build-and-publish.outputs.image_digest }}
+          git checkout -b "${BRANCH_NAME}"
 
-          commit-message: Update frontend image digest
+          git add "${{ vars.GITOPS_VALUES_FILE }}"
+
+          if git diff --cached --quiet; then
+            echo "No GitOps changes detected."
+            exit 0
+          fi
+
+          git commit -m "Deploy DEV image ${IMAGE_DIGEST}"
+
+          git push origin "${BRANCH_NAME}"
+
+          gh pr create \
+            --repo "${{ vars.GITOPS_OWNER }}/${{ vars.GITOPS_REPOSITORY }}" \
+            --base "${{ vars.GITOPS_BRANCH }}" \
+            --head "${BRANCH_NAME}" \
+            --title "Deploy application image to DEV" \
+            --body "Automated GitOps update.
+
+          Image digest: ${IMAGE_DIGEST}
+
+          Please review and merge to allow Argo CD reconciliation."
+
+  # --------------------------------------------------
+  # JOB 4: PIPELINE SUMMARY
+  # --------------------------------------------------
+
+  pipeline-summary:
+
+    name: Pipeline Summary
+
+    runs-on: ubuntu-latest
+
+    needs:
+      - build-and-publish
+      - update-gitops
+
+    if: always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+
+    steps:
+
+      - name: Display Pipeline Status
+        run: |
+          echo "Build and publish status: ${{ needs.build-and-publish.result }}"
+          echo "GitOps update status: ${{ needs.update-gitops.result }}"
+
+          if [[ "${{ needs.build-and-publish.result }}" != "success" ]]; then
+            echo "Image build or publishing failed."
+            exit 1
+          fi
+
+          if [[ "${{ needs.update-gitops.result }}" != "success" ]]; then
+            echo "GitOps update failed."
+            exit 1
+          fi
+
+          echo "CI pipeline completed successfully."
